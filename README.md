@@ -36,8 +36,35 @@ Ulangi langkah 2 buat tiap platform atau key baru. Ga perlu restart apa-apa.
   - **Nama**: default dari nama domain (`api.contoh.com` jadi `contoh`).
   - **Pakai model gratis aja**: cuma model yang namanya ada "free" yang dipakai, biar saldo trial ga kepotong.
   - **Model manual**: buat platform yang ga punya daftar model, atau buat nambah nama yang ga ke-list.
+- **Proxy** (opsional): request ke platform ini keluar lewat proxy. Format `http://user:pass@host:port`, `host:port:user:pass` (gaya provider residential), atau `host:port` tanpa auth. Kosong = langsung, atau ikut `server.proxy` kalau yang itu diisi.
 - **Cek ulang**: baca ulang daftar model platform itu.
 - **Hapus**: klik dua kali (klik pertama jadi "yakin hapus?"). Di baris detail, key bisa dihapus satu-satu.
+
+## Proxy
+
+Request ke platform bisa dikeluarin lewat proxy: per platform, atau satu proxy global buat semua platform yang ga punya proxy sendiri.
+
+```json
+{
+  "server": { "proxy": "http://user:pass@proxy.contoh.com:1337" },
+  "providers": [
+    {
+      "id": "contoh",
+      "baseUrl": "https://api.contoh.com/v1",
+      "keys": ["sk-..."],
+      "proxy": "host:port:user:pass"
+    }
+  ]
+}
+```
+
+- `providers[].proxy` menang di atas `server.proxy`.
+- Format yang didukung: `http://user:pass@host:port`, `https://user:pass@host:port`, `host:port:user:pass`, `host:port`.
+- SOCKS belum didukung.
+- Proxy dipakai buat semua request ke platform itu: baca `/models` waktu nambah platform atau cek ulang, dan request chat.
+- Kredensial proxy ga pernah ditampilin di dashboard, cuma `host:port`.
+- Kalau proxy-nya mati, key itu dihitung gagal dan rute pindah jalur, sama kayak error jaringan biasa.
+- Tanpa dependency baru: tunnel `CONNECT`-nya pakai `node:net` / `node:tls` bawaan Node.
 
 ## Nama model gabungan
 
@@ -200,8 +227,9 @@ Field platform (`providers[]`):
 | `maxTokensCap` | batasi `max_tokens` |
 | `headers`, `extraBody` | header atau field body tambahan |
 | `enabled` | `false` = matiin tanpa hapus |
+| `proxy` | egress lewat proxy (opsional), lihat bagian Proxy |
 
-`server`: `publicUrl`, `apiKeys`, `adminKey`, `localAdmin` (true), `modelFilter` (`["deepseek", "glm"]`, kosong = semua model), `strategy` (`roundrobin` atau `fallback`), `retryOn400` (1), `stickyMinutes` (60), `logDays` (14), `queueTimeoutMs` (30000), `firstByteTimeoutMs` (120000), `nonStreamTimeoutMs` (290000), `maxAttempts` (6), `maxTriesPerTarget` (2), `host`, `port`. Ganti `host` atau `port` baru berlaku setelah restart.
+`server`: `publicUrl`, `apiKeys`, `adminKey`, `proxy` (egress global, opsional), `localAdmin` (true), `modelFilter` (`["deepseek", "glm"]`, kosong = semua model), `strategy` (`roundrobin` atau `fallback`), `retryOn400` (1), `stickyMinutes` (60), `logDays` (14), `queueTimeoutMs` (30000), `firstByteTimeoutMs` (120000), `nonStreamTimeoutMs` (290000), `maxAttempts` (6), `maxTriesPerTarget` (2), `host`, `port`. Ganti `host` atau `port` baru berlaku setelah restart.
 
 `combos` (`{ "nama": { "strategy": "fallback", "targets": ["platform/model", "nama-gabungan"] } }`) sama `aliases` (`{ "nama": "combo atau model" }`, boleh pakai `*` di akhir) buat yang mau ngatur urutan sendiri. Alias cuma dipakai kalau namanya ga punya jalur sama sekali.
 

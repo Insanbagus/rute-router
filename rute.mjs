@@ -13,6 +13,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import net from 'node:net';
+import tls from 'node:tls';
+import https from 'node:https';
+import { Readable } from 'node:stream';
 
 export const VERSION = '0.2.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -239,6 +243,7 @@ const SERVER_DEFAULTS = {
   stickyMinutes: 60,
   maxBodyMB: 64,
   cors: false,
+  proxy: '',
   modelFilter: [],
 };
 
@@ -284,6 +289,7 @@ function normConfig(raw) {
   server.apiKeys = (server.apiKeys || []).map(String).filter(Boolean);
   server.adminKey = String(server.adminKey || '');
   server.publicUrl = String(server.publicUrl || '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
+  server.proxy = String(server.proxy || '').trim();
   server.strategy = server.strategy === 'fallback' ? 'fallback' : 'roundrobin';
   server.localAdmin = server.localAdmin !== false;
   server.modelFilter = parseFilter(server.modelFilter);
@@ -300,10 +306,12 @@ function normConfig(raw) {
     if (/[\/\s]/.test(id)) throw new Error(`provider id tidak boleh ada "/" atau spasi: ${id}`);
     ids.add(id);
     const format = p.format === 'anthropic' ? 'anthropic' : 'openai';
+    const proxy = String(p.proxy || '').trim();
     const num = (v, d = 0) => (v == null || v === '' ? d : Number(v) || 0);
     providers.push({
       id,
       format,
+      proxy,
       enabled: p.enabled !== false,
       baseUrl: normBase(p.baseUrl),
       keys: [...new Set((p.keys || []).map((k) => String(k).trim()).filter(Boolean))],
@@ -1337,7 +1345,7 @@ function stats() {
     });
     rows.sort((a, b) => (a.state === 'siap') - (b.state === 'siap') || b.reqs - a.reqs);
     return {
-      id: p.id, format: p.format, host: hostOf(p.baseUrl), baseUrl: p.baseUrl, enabled: p.enabled, usable: providerUsable(p),
+      id: p.id, format: p.format, host: hostOf(p.baseUrl), baseUrl: p.baseUrl, proxy: maskProxy(p.proxy || C.server.proxy), enabled: p.enabled, usable: providerUsable(p),
       why: !p.baseUrl ? 'baseUrl kosong' : !p.keys.length && !p.anonymous ? 'belum ada key' : '',
       anonymous: p.anonymous, freeOnly: p.freeOnly, addedAt: p.addedAt,
       nkeys: ks.length, ready, cooling, inflight, rpm, limits: p.limits, nmodels: p.models.length, ngroups: ngroups.get(p.id) || 0,
@@ -1363,11 +1371,163 @@ function groupsList() {
 /* ============================== tambah / hapus platform (dashboard) ============================== */
 
 // GET {base}/models pakai key itu. Kalau 404 dan base belum berakhiran /vN, coba {base}/v1.
-async function fetchModels(baseUrl, key) {
+
+/* ============================== proxy keluar ============================== */
+// Proxy egress opsional. Format yang diterima:
+//   http://user:pass@host:port
+//   https://user:pass@host:port   (TLS ke proxy)
+//   host:port:user:pass           (gaya provider residential)
+//   host:port                     (tanpa auth)
+// Dipakai per platform (providers[].proxy) atau global (server.proxy).
+
+const PROXY_CACHE = new Map();
+
+function parseProxy(v) {
+  const s = String(v || '').trim();
+  if (!s) return null;
+  if (PROXY_CACHE.has(s)) return PROXY_CACHE.get(s);
+  let out = null;
+  if (/^socks/i.test(s)) {
+    out = { error: 'proxy socks belum didukung, pakai http://' };
+  } else {
+    try {
+      if (/^https?:\/\//i.test(s)) {
+        const u = new URL(s);
+        const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+        const auth = u.username
+          ? 'Basic ' + Buffer.from(decodeURIComponent(u.username) + ':' + decodeURIComponent(u.password || '')).toString('base64')
+          : '';
+        if (u.hostname && port) out = { host: u.hostname, port, auth, secure: u.protocol === 'https:' };
+      } else {
+        const parts = s.split(':');
+        const port = Number(parts[1]);
+        if (parts[0] && Number.isFinite(port) && port > 0) {
+          const auth = parts.length >= 4 ? 'Basic ' + Buffer.from(parts[2] + ':' + parts.slice(3).join(':')).toString('base64') : '';
+          out = { host: parts[0], port, auth, secure: false };
+        }
+      }
+    } catch {
+      out = null;
+    }
+  }
+  PROXY_CACHE.set(s, out);
+  return out;
+}
+
+function maskProxy(v) {
+  const p = parseProxy(v);
+  return p && p.host ? `${p.host}:${p.port}` : '';
+}
+
+function proxyTunnel(proxy, host, port, timeoutMs = 20000) {
+  return new Promise((resolve, reject) => {
+    const sock = proxy.secure
+      ? tls.connect({ host: proxy.host, port: proxy.port, servername: proxy.host })
+      : net.connect({ host: proxy.host, port: proxy.port });
+    let buf = Buffer.alloc(0);
+    let settled = false;
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch {}
+      reject(e instanceof Error ? e : new Error(String(e)));
+    };
+    sock.setTimeout(timeoutMs, () => fail(new Error('proxy timeout')));
+    sock.on('error', fail);
+    const send = () =>
+      sock.write(
+        `CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n` +
+          (proxy.auth ? `Proxy-Authorization: ${proxy.auth}\r\n` : '') +
+          'Proxy-Connection: keep-alive\r\n\r\n',
+      );
+    if (proxy.secure) sock.once('secureConnect', send);
+    else sock.once('connect', send);
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const i = buf.indexOf('\r\n\r\n');
+      if (i < 0) return;
+      const head = buf.slice(0, i).toString('latin1');
+      const rest = buf.slice(i + 4);
+      sock.removeListener('data', onData);
+      const m = /^HTTP\/1\.[01]\s+(\d{3})/.exec(head);
+      if (!m || m[1] !== '200') return fail(new Error(`proxy menolak CONNECT (${m ? m[1] : '?'})`));
+      if (settled) return;
+      settled = true;
+      sock.setTimeout(0);
+      if (rest.length) sock.unshift(rest);
+      resolve(sock);
+    };
+    sock.on('data', onData);
+  });
+}
+
+// fetch() tapi lewat proxy HTTP(S) kalau proxyStr diisi.
+async function proxyFetch(urlStr, opts = {}, proxyStr = '', hops = 0) {
+  const proxy = parseProxy(proxyStr);
+  if (!proxy) return fetch(urlStr, opts);
+  if (proxy.error) throw new Error(proxy.error);
+  const target = new URL(urlStr);
+  const isHttps = target.protocol === 'https:';
+  const port = Number(target.port || (isHttps ? 443 : 80));
+  const raw = await proxyTunnel(proxy, target.hostname, port);
+  let socket = raw;
+  if (isHttps) {
+    socket = await new Promise((resolve, reject) => {
+      const s = tls.connect({ socket: raw, servername: target.hostname }, () => resolve(s));
+      s.once('error', reject);
+    });
+  }
+  const headers = { ...(opts.headers || {}) };
+  if (!Object.keys(headers).some((k) => k.toLowerCase() === 'host')) headers.host = target.host;
+  const mod = isHttps ? https : http;
+  const res = await new Promise((resolve, reject) => {
+    const agent = new mod.Agent({ keepAlive: false });
+    agent.createConnection = () => socket;
+    const req = mod.request(
+      { method: opts.method || 'GET', path: target.pathname + target.search, headers, agent },
+      (r) => {
+        const h = new Headers();
+        for (const [k, v] of Object.entries(r.headers)) {
+          if (Array.isArray(v)) for (const x of v) h.append(k, x);
+          else if (v != null) h.set(k, String(v));
+        }
+        const empty = r.statusCode === 204 || r.statusCode === 205 || r.statusCode === 304;
+        resolve(new Response(empty ? null : Readable.toWeb(r), { status: r.statusCode, statusText: r.statusMessage, headers: h }));
+      },
+    );
+    req.on('error', (e) => {
+      try { socket.destroy(); } catch {}
+      reject(e);
+    });
+    const signal = opts.signal;
+    if (signal) {
+      const onAbort = () => { try { req.destroy(new Error('aborted')); } catch {} };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const body = opts.body;
+    if (body != null) req.write(typeof body === 'string' || Buffer.isBuffer(body) ? body : String(body));
+    req.end();
+  });
+  const loc = res.headers.get('location');
+  if ([301, 302, 303, 307, 308].includes(res.status) && loc && hops < 3) {
+    const next = new URL(loc, urlStr).toString();
+    const dropBody = res.status === 303 || ((res.status === 301 || res.status === 302) && String(opts.method || 'GET').toUpperCase() === 'POST');
+    return proxyFetch(next, { ...opts, method: dropBody ? 'GET' : opts.method, body: dropBody ? undefined : opts.body }, proxyStr, hops + 1);
+  }
+  return res;
+}
+
+// Semua request ke upstream lewat sini: proxy platform, kalau kosong pakai proxy global.
+function upstreamFetch(p, url, opts) {
+  return proxyFetch(url, opts, p.proxy || C.server.proxy);
+}
+
+async function fetchModels(baseUrl, key, proxy) {
   const one = async (base) => {
     const headers = { 'user-agent': `rute/${VERSION}`, accept: 'application/json', 'anthropic-version': '2023-06-01' };
     if (key) { headers.authorization = 'Bearer ' + key; headers['x-api-key'] = key; }
-    const r = await fetch(base + '/models', { headers, signal: AbortSignal.timeout(20000) });
+    const r = await proxyFetch(base + '/models', { headers, signal: AbortSignal.timeout(20000) }, proxy);
     const text = await r.text();
     let j = null;
     try { j = JSON.parse(text); } catch {}
@@ -1394,10 +1554,13 @@ async function addPlatform(b) {
   const input = cleanBaseUrl(b.baseUrl);
   if (!input) throw httpErr(400, 'Base URL harus diawali http:// atau https://, contoh https://api.contoh.com/v1');
   const key = String(b.key ?? '').trim();
+  const proxy = String(b.proxy ?? '').trim();
+  const pp = proxy ? parseProxy(proxy) : null;
+  if (proxy && (!pp || pp.error)) throw httpErr(400, pp?.error || 'Proxy ga valid. Format: http://user:pass@host:port atau host:port:user:pass');
   if (key && (/\s/.test(key) || key.length > 1024)) throw httpErr(400, 'API key ga valid (ada spasi, atau kepanjangan).');
   const manual = [...new Set(String(b.models ?? '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean))].slice(0, 500);
   const name = String(b.name ?? '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
-  const det = await fetchModels(input, key);
+  const det = await fetchModels(input, key, proxy || C.server.proxy);
   if (!det.ok && (det.status === 401 || det.status === 403) && !manual.length) {
     throw httpErr(400, key ? `Key ditolak sama platform (HTTP ${det.status}): ${det.err}` : `Platform ini butuh API key (HTTP ${det.status}).`);
   }
@@ -1420,13 +1583,14 @@ async function addPlatform(b) {
       p.models = models;
       p.modelsAt = at;
       if (b.freeOnly != null) p.freeOnly = !!b.freeOnly;
+      if (proxy) p.proxy = proxy;
       return { id: String(p.id), added: key ? 'key' : 'anon', nkeys: p.keys.length };
     }
     const taken = new Set(raw.providers.map((x) => String(x?.id)));
     const root = name || idFromUrl(base);
     let id = root;
     for (let i = 2; taken.has(id); i++) id = `${root}-${i}`;
-    raw.providers.push({ id, baseUrl: base, format, keys: key ? [key] : [], ...(key ? {} : { anonymous: true }), freeOnly: !!b.freeOnly, models, addedAt: at, modelsAt: at });
+    raw.providers.push({ id, baseUrl: base, format, ...(proxy ? { proxy } : {}), keys: key ? [key] : [], ...(key ? {} : { anonymous: true }), freeOnly: !!b.freeOnly, models, addedAt: at, modelsAt: at });
     return { id, added: 'platform', nkeys: key ? 1 : 0 };
   });
   const names = servedBy(r.id);
@@ -1460,7 +1624,7 @@ async function refreshPlatform(b) {
   if (!p) throw httpErr(404, `Platform ${b.id} ga ada.`);
   let det = null;
   for (const k of (p.keys.length ? p.keys : ['']).slice(0, 3)) {
-    det = await fetchModels(p.baseUrl, k);
+    det = await fetchModels(p.baseUrl, k, p.proxy || C.server.proxy);
     if (det.ok) break;
   }
   if (!det?.ok) throw httpErr(502, `Daftar model ga kebaca (${det?.status ? 'HTTP ' + det.status : 'gagal konek'}: ${det?.err || ''})`);
@@ -1797,7 +1961,7 @@ async function attempt(ctx, tg, s) {
 
   let resp;
   try {
-    resp = await fetch(url, { method: 'POST', headers: upstreamHeaders(p, s, ctx, up), body: JSON.stringify(body), signal });
+    resp = await upstreamFetch(p, url, { method: 'POST', headers: upstreamHeaders(p, s, ctx, up), body: JSON.stringify(body), signal });
   } catch (e) {
     clear();
     return { ok: false, kind: gone() ? 'client' : 'network', msg: errMsg(e) };
@@ -1980,7 +2144,7 @@ async function testKey(p, key) {
   for (const [k, v] of Object.entries(p.headers)) headers[k.toLowerCase()] = String(v);
   const t0 = now();
   try {
-    const r = await fetch(p.baseUrl + '/models', { headers, signal: AbortSignal.timeout(15000) });
+    const r = await proxyFetch(p.baseUrl + '/models', { headers, signal: AbortSignal.timeout(15000) }, p.proxy || C.server.proxy);
     const text = await r.text();
     let ids = [];
     try { const j = JSON.parse(text); ids = (j.data || j.models || []).map((m) => m?.id || m?.name).filter(Boolean); } catch {}

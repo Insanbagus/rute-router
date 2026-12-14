@@ -76,6 +76,7 @@ button:disabled{opacity:.55;cursor:default}
         <h2>Tambah platform</h2>
         <form id="addForm" autocomplete="off">
           <div class="f"><span>Base URL</span><input type="url" id="fBase" placeholder="https://api.contoh.com/v1" required></div>
+          <div class="f"><span>Proxy (opsional, khusus platform ini)</span><input type="text" id="fProxy" placeholder="http://user:pass@host:port atau host:port:user:pass"></div>
           <div class="f"><span>API key (kosongin kalau platform-nya ga butuh key)</span><input type="password" id="fKey" placeholder="sk-..."></div>
           <details><summary>Opsi tambahan</summary>
             <div class="f"><span>Nama (opsional, default dari nama domain)</span><input type="text" id="fName" placeholder="misal contoh"></div>
@@ -181,12 +182,12 @@ $('addForm').addEventListener('submit', async (e) => {
   const btn = $('addBtn'), msg = $('addMsg');
   btn.disabled = true; msg.className = 'msg mut'; msg.textContent = 'Ngecek platform dan baca daftar modelnya...';
   try {
-    const r = await api('/api/platforms', { baseUrl: $('fBase').value, key: $('fKey').value, name: $('fName').value, freeOnly: $('fFree').checked, models: $('fModels').value });
+    const r = await api('/api/platforms', { baseUrl: $('fBase').value, key: $('fKey').value, name: $('fName').value, freeOnly: $('fFree').checked, models: $('fModels').value, proxy: $('fProxy').value });
     msg.className = 'msg ok';
     const what = r.added === 'platform' ? 'Platform baru "' + r.id + '"' : 'Key ditambah ke "' + r.id + '" (sekarang ' + r.nkeys + ' key)';
     msg.textContent = what + ' tersimpan. ' + r.nmodels + ' model, jadi ' + r.ngroups + ' nama model' + (r.listed ? '' : ' (dari isian manual)') + '.\n' +
       (r.names.length ? 'Contoh nama buat agent: ' + r.names.slice(0, 8).join(', ') : '');
-    $('fKey').value = ''; $('fModels').value = '';
+    $('fKey').value = ''; $('fModels').value = ''; $('fProxy').value = '';
     GROUPS_VER = undefined;
     tick();
   } catch (err) {
@@ -249,7 +250,7 @@ function provRow(p, nowSrv) {
       const del = s.label === 'anon' ? '' : '<button class="danger" data-act="del" data-id="' + esc(p.id) + '" data-h="' + esc(s.h) + '">' + (armed('del', p.id, s.h) ? 'yakin?' : 'hapus key') + '</button>';
       k += '<tr><td><code>' + esc(s.label) + '</code></td><td><span class="pill ' + cls + '">' + label + '</span></td><td class="n">' + s.inflight + '</td><td class="n">' + num(s.reqs) + '</td><td class="n">' + num(s.ok) + '</td><td class="n">' + num(s.errs) + '</td><td class="err" title="' + note.replace(/<[^>]+>/g, '') + '">' + note + '</td><td>' + del + '</td></tr>';
     }
-    h += '<tr class="sub"><td colspan="10"><details data-pid="' + esc(p.id) + '"' + (OPEN.has(p.id) ? ' open' : '') + '><summary>' + p.nkeys + ' key · ' + num(p.nmodels) + ' model · ' + esc(p.baseUrl) + '</summary><table>' + k + '</table></details></td></tr>';
+    h += '<tr class="sub"><td colspan="10"><details data-pid="' + esc(p.id) + '"' + (OPEN.has(p.id) ? ' open' : '') + '><summary>' + p.nkeys + ' key · ' + num(p.nmodels) + ' model · ' + esc(p.baseUrl) + (p.proxy ? ' · proxy ' + esc(p.proxy) : '') + '</summary><table>' + k + '</table></details></td></tr>';
   }
   return h;
 }
